@@ -3,7 +3,8 @@
 ## Required Libraries
 
 ### Primary Dependencies
-```
+
+```txt
 trame
 trame-client
 trame-server
@@ -25,8 +26,16 @@ wikipedia-api
 ```
 
 ### Additional Dependencies
-```
+
+```txt
 plotly
+```
+
+### Python Standard Library (no install needed)
+
+The project also uses standard-library modules such as:
+
+```txt
 json
 datetime
 traceback
@@ -45,3 +54,23 @@ traceback
      - First column: County names
      - Years 2010-2019 as subsequent columns
      - Population values as numbers
+
+## Run
+
+### Option A (recommended): use the provided batch file (Windows)
+
+From the project folder, run:
+
+```bat
+run.bat
+```
+
+### Option B: run directly with the project virtual environment
+
+From PowerShell in the project folder:
+
+```powershell
+.\venv\Scripts\python.exe .\Project_Final_Source_Code.py --server
+```
+
+Then open the printed **Local** URL (for example `http://localhost:7654/`).

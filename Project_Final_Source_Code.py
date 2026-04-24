@@ -6,6 +6,7 @@ import vtk as vtk_lib
 import pandas as pd
 import altair as alt
 import traceback
+import base64
 from scipy import stats
 import numpy as np
 import requests
@@ -38,6 +39,13 @@ population_data['County'] = population_data['County'].str.strip()
 # Get counties list
 counties = sorted(population_data['County'].unique())
 county_list = list(counties)
+CHART_TYPE_ITEMS = [
+    "POPULATION TREND",
+    "GROWTH RATE",
+    "STATE POPULATION %",
+    "POPULATION RANK",
+    "STATE MEAN",
+]
 
 # Initialize state
 state.counties = county_list
@@ -238,9 +246,10 @@ def create_chart(county_name, chart_type):
     county_data = processed_data[processed_data['County'] == county_name]
 
     try:
+        # Let Vega-Lite size to the card width, with taller canvas for readability
         base = alt.Chart(county_data).properties(
-            width=600,
-            height=400
+            width="container",
+            height=560,
         ).interactive()
 
         if chart_type == "POPULATION TREND":
@@ -349,7 +358,7 @@ def create_density_chart(density_data, selected_region=None):
         plot_data = density_data[density_data['Region'] == selected_region]
 
     base = alt.Chart(plot_data).properties(
-        width=600,
+        width="container",
         height=400,
         title="Population Distribution by Region"
     )
@@ -383,8 +392,8 @@ def create_scatter_matrix(processed_data):
     
     # Create the base chart
     base = alt.Chart(processed_data).properties(
-        width=150,
-        height=150
+        width=220,
+        height=220
     )
 
     # Create scatter plot matrix
@@ -460,7 +469,7 @@ def create_pie_chart(data, selected_year=None):
             alt.Tooltip('Percentage:Q', title='Percentage', format='.1f')
         ]
     ).properties(
-        width=500,
+        width="container",
         height=500,
         title=alt.TitleParams(
             text=f"Population Distribution by Region ({selected_year})",
@@ -518,7 +527,7 @@ def create_heatmap(data, selected_year=None):
                        title='Avg Growth Rate')
         ]
     ).properties(
-        width=600,
+        width="container",
         height=400,
         title=f"Population vs Growth Rate Distribution ({selected_year})"
     )
@@ -565,7 +574,7 @@ def create_regional_bar_chart(data, selected_year=None):
             alt.Tooltip('Population:Q', format=',.0f')
         ]
     ).properties(
-        width=600,
+        width="container",
         height=400,
         title=f"Regional Population Comparison ({selected_year})"
     ).interactive()
@@ -593,7 +602,7 @@ def create_comparison_chart(county1, county2):
                     axis=alt.Axis(format=',.0f')),
             color=alt.value('#4CAF50')
         ).properties(
-            width=600,
+            width="container",
             height=400
         )
         
@@ -726,7 +735,7 @@ def create_correlation_heatmap(data, year):
             alt.Tooltip('correlation:Q', title='Correlation', format='.2f')
         ]
     ).properties(
-        width=400,
+        width="container",
         height=400,
         title='Correlation Matrix'
     )
@@ -805,7 +814,7 @@ def handle_cluster_analysis(cluster_analysis, **kwargs):
                         alt.Tooltip('Cluster:N')
                     ]
                 ).properties(
-                    width=600,
+                    width="container",
                     height=400,
                     title='County Clusters based on Population and Growth'
                 ).interactive()
@@ -941,9 +950,9 @@ def create_forecast_chart(county_name):
 
         # Add title and make interactive
         chart = chart.properties(
-            width=600,
-            height=400,
-            title=f"Population {'Trend and Forecast' if state.show_predictions else 'Trend'} for {county_name}"
+            width="container",
+            height=560,
+            title=f"Population {'Trend and Forecast' if state.show_predictions else 'Trend'} for {county_name}",
         ).interactive()
         
         return chart
@@ -1037,7 +1046,7 @@ def create_cluster_visualization(clustered_data):
                 alt.Tooltip('Cluster:N')
             ]
         ).properties(
-            width=600,
+            width="container",
             height=400,
             title='County Clusters based on Population and Growth'
         ).interactive()
@@ -1389,6 +1398,8 @@ def handle_county_change(selected_county, **kwargs):
     update_visualization(selected_county, state.chart_type)
     if state.current_view == "trends":
         update_trends_view()
+    elif state.current_view == "reports":
+        generate_county_report()
 
 @state.change("chart_type")
 def handle_chart_change(chart_type, **kwargs):
@@ -1426,6 +1437,8 @@ def handle_year_change(selected_year, **kwargs):
         update_demographics_view()
     elif state.current_view == "trends":
         update_trends_view()
+    elif state.current_view == "reports":
+        generate_county_report()
 
 
 @state.change("dark_mode")
@@ -1462,6 +1475,160 @@ def handle_theme_change(dark_mode, **kwargs):
 
 state.regional_stats_text = ""
 state.report_text = "Select a county and explore different views to generate reports."
+state.report_generated = False
+state.report_summary_text = "Click Generate Report to populate this section."
+state.report_stats_text = "Computed county statistics will appear here."
+state.report_insights_text = "Narrative insights will appear here."
+state.report_chart_refs_text = "Chart references will appear here."
+state.report_txt_payload = ""
+state.report_filename = "county_report.txt"
+
+
+def _format_int(value):
+    try:
+        return f"{int(round(float(value))):,}"
+    except Exception:
+        return "N/A"
+
+
+def _format_pct(value, digits=2):
+    try:
+        return f"{float(value):.{digits}f}%"
+    except Exception:
+        return "N/A"
+
+
+def _build_county_report_sections(county_name, year):
+    """Build report sections from existing county/year metrics."""
+    year_data = processed_data[processed_data["Year"] == year].copy()
+    county_series = processed_data[processed_data["County"] == county_name].copy().sort_values("Year")
+    county_year = year_data[year_data["County"] == county_name]
+    if county_year.empty:
+        return None
+
+    current = county_year.iloc[0]
+    region = next((r for r, counties in REGIONS.items() if county_name in counties), "Other")
+    region_df = year_data.copy()
+    region_df["Region"] = region_df["County"].apply(
+        lambda x: next((r for r, counties in REGIONS.items() if x in counties), "Other")
+    )
+    region_stats = region_df[region_df["Region"] == region]
+
+    regional_avg_pop = region_stats["Population"].mean() if not region_stats.empty else np.nan
+    regional_avg_growth = region_stats["Growth_Rate"].mean() if not region_stats.empty else np.nan
+    state_total = year_data["Population"].sum()
+    state_rank = int(current["Rank"]) if pd.notna(current["Rank"]) else None
+    rank_start = county_series.iloc[0]["Rank"] if not county_series.empty else np.nan
+    rank_end = county_series.iloc[-1]["Rank"] if not county_series.empty else np.nan
+    rank_delta = int(rank_start - rank_end) if pd.notna(rank_start) and pd.notna(rank_end) else None
+
+    quick_summary = (
+        f"County: {county_name}\n"
+        f"Year: {year}\n"
+        f"Region: {region}\n"
+        f"Population: {_format_int(current['Population'])}\n"
+        f"Growth Rate: {_format_pct(current['Growth_Rate'], 1)}"
+    )
+
+    computed_stats = (
+        f"State Rank ({year}): {state_rank if state_rank is not None else 'N/A'}\n"
+        f"Share of State Population: {_format_pct((current['Population'] / state_total) * 100, 2) if state_total else 'N/A'}\n"
+        f"Average Growth (2010-2019): {_format_pct(county_series['Growth_Rate'].mean(), 2)}\n"
+        f"Regional Avg Population: {_format_int(regional_avg_pop)}\n"
+        f"Regional Avg Growth: {_format_pct(regional_avg_growth, 2)}\n"
+        f"Population Range (2010-2019): {_format_int(county_series['Population'].min())} to {_format_int(county_series['Population'].max())}\n"
+        f"Rank Change (2010 -> {year}): {rank_delta if rank_delta is not None else 'N/A'}"
+    )
+
+    insights = []
+    if pd.notna(current["Growth_Rate"]):
+        if current["Growth_Rate"] >= 2.0:
+            insights.append("Growth momentum is strong based on current-year trend.")
+        elif current["Growth_Rate"] <= 0:
+            insights.append("Growth is flat/negative and should be monitored.")
+        else:
+            insights.append("Growth is moderate and stable.")
+    if pd.notna(regional_avg_growth) and pd.notna(current["Growth_Rate"]):
+        if current["Growth_Rate"] > regional_avg_growth:
+            insights.append("County growth is above regional average this year.")
+        else:
+            insights.append("County growth is below regional average this year.")
+    if rank_delta is not None:
+        insights.append(
+            "Population rank improved over time." if rank_delta > 0
+            else "Population rank declined over time." if rank_delta < 0
+            else "Population rank remained stable over time."
+        )
+    narrative = "\n".join([f"- {line}" for line in insights]) if insights else "- No insights available."
+
+    chart_refs = (
+        f"- Population Trend - {county_name}\n"
+        f"- Growth Rate - {county_name}\n"
+        f"- State Population Share - {county_name}\n"
+        f"- Population Rank - {county_name}\n"
+        f"- Population Forecast - {county_name}\n"
+        f"- Regional Population Distribution ({year})\n"
+        f"- Regional Population Comparison ({year})\n"
+        f"- Population vs Growth Rate Distribution ({year})"
+    )
+
+    return {
+        "summary": quick_summary,
+        "stats": computed_stats,
+        "insights": narrative,
+        "chart_refs": chart_refs,
+    }
+
+
+def generate_county_report():
+    try:
+        county = state.selected_county
+        year = state.selected_year
+        if not county:
+            state.report_generated = False
+            state.report_text = "Select a county to generate a report."
+            return
+
+        sections = _build_county_report_sections(county, year)
+        if not sections:
+            state.report_generated = False
+            state.report_text = "Unable to build report for this county/year."
+            return
+
+        state.report_summary_text = sections["summary"]
+        state.report_stats_text = sections["stats"]
+        state.report_insights_text = sections["insights"]
+        state.report_chart_refs_text = sections["chart_refs"]
+        state.report_generated = True
+        state.report_filename = f"{county.replace(' ', '_')}_{year}_report.txt"
+
+        txt_report = (
+            "County Analytics Report\n"
+            "========================\n\n"
+            "Quick Summary\n"
+            "-------------\n"
+            f"{state.report_summary_text}\n\n"
+            "Computed Stats\n"
+            "--------------\n"
+            f"{state.report_stats_text}\n\n"
+            "Narrative Insights\n"
+            "------------------\n"
+            f"{state.report_insights_text}\n\n"
+            "Chart References\n"
+            "----------------\n"
+            f"{state.report_chart_refs_text}\n"
+        )
+        state.report_text = txt_report
+        state.report_txt_payload = base64.b64encode(txt_report.encode("utf-8")).decode("ascii")
+    except Exception as e:
+        state.report_generated = False
+        state.report_text = f"Report generation failed: {e}"
+        traceback.print_exc()
+
+
+ctrl.generate_report = generate_county_report
+# Prime report data so cards can render immediately for current county/year.
+generate_county_report()
 
 def update_regional_view():
     """Populate the Regional Analysis view charts"""
@@ -1526,7 +1693,7 @@ def update_trends_view():
             y=alt.Y('Population:Q', title='Population',
                      axis=alt.Axis(format=',.0f'), scale=alt.Scale(zero=False)),
             tooltip=[alt.Tooltip('Year:Q'), alt.Tooltip('Population:Q', format=',.0f')]
-        ).properties(width=550, height=350,
+        ).properties(width="container", height=520,
                      title=f"Population Trend - {county}").interactive()
         if hasattr(ctrl, 'trends_pop_update'):
             ctrl.trends_pop_update(pop_chart)
@@ -1538,7 +1705,7 @@ def update_trends_view():
             color=alt.condition(alt.datum.Growth_Rate > 0,
                                 alt.value('#4CAF50'), alt.value('#FF5252')),
             tooltip=[alt.Tooltip('Year:Q'), alt.Tooltip('Growth_Rate:Q', format='.2f')]
-        ).properties(width=550, height=350,
+        ).properties(width="container", height=520,
                      title=f"Growth Rate - {county}").interactive()
         if hasattr(ctrl, 'trends_growth_update'):
             ctrl.trends_growth_update(growth_chart)
@@ -1551,7 +1718,7 @@ def update_trends_view():
             y=alt.Y('Pct_of_State:Q', title='% of State Population',
                      axis=alt.Axis(format='.3f')),
             tooltip=[alt.Tooltip('Year:Q'), alt.Tooltip('Pct_of_State:Q', format='.3f')]
-        ).properties(width=550, height=350,
+        ).properties(width="container", height=520,
                      title=f"State Population Share - {county}").interactive()
         if hasattr(ctrl, 'trends_pct_update'):
             ctrl.trends_pct_update(pct_chart)
@@ -1564,7 +1731,7 @@ def update_trends_view():
             y=alt.Y('Rank:Q', title='Rank', scale=alt.Scale(reverse=True)),
             tooltip=[alt.Tooltip('Year:Q'), alt.Tooltip('Rank:Q', format='.0f'),
                      alt.Tooltip('Population:Q', format=',.0f')]
-        ).properties(width=550, height=350,
+        ).properties(width="container", height=520,
                      title=f"Population Rank - {county}").interactive()
         if hasattr(ctrl, 'trends_rank_update'):
             ctrl.trends_rank_update(rank_chart)
@@ -1625,7 +1792,7 @@ def update_demographics_view():
                                             range=['#4CAF50', '#FF5252'])),
             tooltip=[alt.Tooltip('County:N'), alt.Tooltip('Population:Q', format=',.0f'),
                      alt.Tooltip('Category:N')]
-        ).properties(width=700, height=380,
+        ).properties(width="container", height=520,
                      title=f"Top & Bottom 10 Counties by Population ({year})").interactive()
         if hasattr(ctrl, 'demo_topbot_update'):
             ctrl.demo_topbot_update(topbot_chart)
@@ -1644,6 +1811,8 @@ def handle_view_change(current_view, **kwargs):
         update_trends_view()
     elif current_view == "demographics":
         update_demographics_view()
+    elif current_view == "reports":
+        generate_county_report()
 
 # UI Layout - Single merged header (layout provides one app bar)
 with SinglePageWithDrawerLayout(
@@ -1774,6 +1943,90 @@ with SinglePageWithDrawerLayout(
             .v-card:hover {
                 transform: translateY(-2px);
                 box-shadow: 0 4px 12px rgba(0,0,0,0.15) !important;
+            }
+            .tc-view-shell {
+                max-width: 1240px;
+                margin: 0 auto;
+            }
+            .tc-chart-card {
+                border: 1px solid #e2e8f0 !important;
+                box-shadow: 0 1px 3px rgba(15, 23, 42, 0.08) !important;
+                background: #ffffff !important;
+            }
+            .tc-chart-title {
+                font-size: 1rem !important;
+                font-weight: 600 !important;
+                color: #1e293b !important;
+                border-bottom: 1px solid #e2e8f0;
+                min-height: 52px;
+            }
+            .tc-chart-frame {
+                min-height: 420px;
+                display: flex;
+                align-items: center;
+                justify-content: center;
+                padding: 12px;
+            }
+            .tc-chart-frame > div,
+            .tc-chart-frame .vega-embed,
+            .tc-chart-frame canvas,
+            .tc-chart-frame svg {
+                width: 100% !important;
+                max-width: 100% !important;
+                margin: 0 auto !important;
+            }
+            .tc-report-pre {
+                white-space: pre-wrap;
+                font-size: 14px;
+                line-height: 1.55;
+            }
+            .tc-report-card {
+                height: 100%;
+                display: flex;
+                flex-direction: column;
+            }
+            .tc-report-card .v-card-text {
+                flex: 1 1 auto;
+                padding: 16px !important;
+                background: #ffffff;
+            }
+            .tc-report-head {
+                font-size: 0.95rem !important;
+                font-weight: 600 !important;
+                color: #1e293b !important;
+                border-bottom: 1px solid #e2e8f0;
+                min-height: 48px;
+            }
+            .tc-report-status {
+                border: 1px solid #e2e8f0;
+                border-radius: 12px;
+            }
+            .tc-settings-card {
+                height: 100%;
+            }
+            .tc-settings-card .v-card-text {
+                flex: 1 1 auto;
+            }
+            .tc-settings-actions {
+                align-items: flex-start;
+            }
+            .tc-settings-actions .v-btn {
+                align-self: flex-start;
+                width: auto;
+                min-width: 200px;
+                max-width: 100%;
+            }
+            .tc-settings-about-row {
+                border-bottom: 1px solid #e2e8f0;
+                padding: 12px 0;
+            }
+            .tc-settings-about-row:last-child {
+                border-bottom: none;
+            }
+            .tc-settings-hint {
+                font-size: 0.8125rem;
+                line-height: 1.45;
+                color: #64748b;
             }
         """)
         # Dashboard View
@@ -1937,21 +2190,21 @@ with SinglePageWithDrawerLayout(
                 vuetify3.VDivider(classes="mb-4")
                 with vuetify3.VRow(classes="ga-4"):
                     # Map
-                    with vuetify3.VCol(cols=12, md=6):
+                    with vuetify3.VCol(cols=12):
                         with vuetify3.VCard(elevation=2, rounded="lg", classes="overflow-hidden"):
                             with vuetify3.VCardTitle():
                                 "Texas Counties Map"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(classes="pa-0"):
                                 view = vtk.VtkLocalView(
                                     render_window,
-                                    style="height: 600px;",
+                                    style="width: 100%; height: 600px; display: block;",
                                     click="click_event = JSON.stringify($event)"
                                 )
                                 ctrl.view_update = view.update
                                 ctrl.view_reset_camera = view.reset_camera
                     
                     # Charts
-                    with vuetify3.VCol(cols=12, md=6):
+                    with vuetify3.VCol(cols=12):
                         with vuetify3.VCard(elevation=2, rounded="lg", classes="overflow-hidden d-flex flex-column", style={"min-height": "600px"}):
                             with vuetify3.VCardTitle():
                                 "Population Analysis"
@@ -1988,7 +2241,7 @@ with SinglePageWithDrawerLayout(
             classes="fill-height pa-4 pa-md-6",
             v_show="current_view === 'regional'"
         ):
-            with vuetify3.VContainer(fluid=True, classes="pa-4"):
+            with vuetify3.VContainer(fluid=True, classes="pa-4 tc-view-shell"):
                 with vuetify3.VRow(classes="mb-4"):
                     with vuetify3.VCol(cols=12):
                         vuetify3.VSlider(
@@ -1999,30 +2252,30 @@ with SinglePageWithDrawerLayout(
                             hide_details=True
                         )
                 with vuetify3.VRow():
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Regional Population Distribution"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 regional_pie_view = vega.Figure(
                                     style={"width": "100%", "height": "500px"}
                                 )
                                 ctrl.regional_pie_update = regional_pie_view.update
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Regional Population Comparison"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 regional_bar_view = vega.Figure(
                                     style={"width": "100%", "height": "500px"}
                                 )
                                 ctrl.regional_bar_update = regional_bar_view.update
                 with vuetify3.VRow(classes="mt-4"):
                     with vuetify3.VCol(cols=12):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Population Density by Region"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 regional_density_view = vega.Figure(
                                     style={"width": "100%", "height": "450px"}
                                 )
@@ -2044,7 +2297,7 @@ with SinglePageWithDrawerLayout(
             classes="fill-height pa-4 pa-md-6",
             v_show="current_view === 'trends'"
         ):
-            with vuetify3.VContainer(fluid=True, classes="pa-4"):
+            with vuetify3.VContainer(fluid=True, classes="pa-4 tc-view-shell"):
                 with vuetify3.VRow(classes="mb-4"):
                     with vuetify3.VCol(cols=12, md=4):
                         vuetify3.VSelect(
@@ -2056,49 +2309,49 @@ with SinglePageWithDrawerLayout(
                             variant="outlined",
                         )
                 with vuetify3.VRow():
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Population Trend (2010-2019)"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 trends_pop_view = vega.Figure(
                                     style={"width": "100%", "height": "400px"}
                                 )
                                 ctrl.trends_pop_update = trends_pop_view.update
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Growth Rate Over Time"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 trends_growth_view = vega.Figure(
                                     style={"width": "100%", "height": "400px"}
                                 )
                                 ctrl.trends_growth_update = trends_growth_view.update
                 with vuetify3.VRow(classes="mt-4"):
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "State Population Share"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 trends_pct_view = vega.Figure(
                                     style={"width": "100%", "height": "400px"}
                                 )
                                 ctrl.trends_pct_update = trends_pct_view.update
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Population Rank History"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 trends_rank_view = vega.Figure(
                                     style={"width": "100%", "height": "400px"}
                                 )
                                 ctrl.trends_rank_update = trends_rank_view.update
                 with vuetify3.VRow(classes="mt-4"):
                     with vuetify3.VCol(cols=12):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Population Forecast"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 trends_forecast_view = vega.Figure(
                                     style={"width": "100%", "height": "400px"}
                                 )
@@ -2110,7 +2363,7 @@ with SinglePageWithDrawerLayout(
             classes="fill-height pa-4 pa-md-6",
             v_show="current_view === 'demographics'"
         ):
-            with vuetify3.VContainer(fluid=True, classes="pa-4"):
+            with vuetify3.VContainer(fluid=True, classes="pa-4 tc-view-shell"):
                 with vuetify3.VRow(classes="mb-4"):
                     with vuetify3.VCol(cols=12):
                         vuetify3.VSlider(
@@ -2121,49 +2374,49 @@ with SinglePageWithDrawerLayout(
                             hide_details=True
                         )
                 with vuetify3.VRow():
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Population vs Growth Rate"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 demo_heatmap_view = vega.Figure(
                                     style={"width": "100%", "height": "450px"}
                                 )
                                 ctrl.demo_heatmap_update = demo_heatmap_view.update
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Correlation Heatmap"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 demo_corr_view = vega.Figure(
                                     style={"width": "100%", "height": "450px"}
                                 )
                                 ctrl.demo_corr_update = demo_corr_view.update
                 with vuetify3.VRow(classes="mt-4"):
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Scatter Matrix"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 demo_scatter_view = vega.Figure(
                                     style={"width": "100%", "height": "500px"}
                                 )
                                 ctrl.demo_scatter_update = demo_scatter_view.update
-                    with vuetify3.VCol(cols=12, md=6):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "County Clusters"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 demo_cluster_view = vega.Figure(
                                     style={"width": "100%", "height": "500px"}
                                 )
                                 ctrl.demo_cluster_update = demo_cluster_view.update
                 with vuetify3.VRow(classes="mt-4"):
                     with vuetify3.VCol(cols=12):
-                        with vuetify3.VCard(elevation=2, rounded="lg"):
-                            with vuetify3.VCardTitle():
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
                                 "Top / Bottom Counties"
-                            with vuetify3.VCardText():
+                            with vuetify3.VCardText(class_="tc-chart-frame"):
                                 demo_topbot_view = vega.Figure(
                                     style={"width": "100%", "height": "400px"}
                                 )
@@ -2172,42 +2425,341 @@ with SinglePageWithDrawerLayout(
         # ── Reports View ──
         with vuetify3.VContainer(
             fluid=True,
-            classes="fill-height pa-4 pa-md-6",
+            classes="pa-4 pa-md-6",
             v_show="current_view === 'reports'"
         ):
-            with vuetify3.VCard(classes="fill-height overflow-hidden", elevation=2, rounded="lg"):
-                with vuetify3.VCardTitle():
-                    "Analysis Reports"
-                with vuetify3.VCardText():
-                    html.Pre(
-                        "{{ report_text }}",
-                        style="font-size: 14px; white-space: pre-wrap;"
-                    )
+            with vuetify3.VContainer(fluid=True, classes="pa-4 tc-view-shell"):
+                with vuetify3.VCard(classes="overflow-hidden tc-chart-card", elevation=2, rounded="lg"):
+                    with vuetify3.VCardTitle(class_="tc-chart-title d-flex align-center flex-wrap ga-2"):
+                        "County Reports"
+                        vuetify3.VSpacer()
+                        vuetify3.VChip(
+                            size="small",
+                            color="primary",
+                            variant="flat",
+                            children=["{{ selected_county || 'No county' }} · {{ selected_year }}"],
+                        )
+                    with vuetify3.VCardText(class_="pa-4 pa-md-6"):
+                        with vuetify3.VRow(classes="mb-3", align="center", justify="space-between", no_gutters=False):
+                            with vuetify3.VCol(cols=12, md=6):
+                                vuetify3.VBtn(
+                                    text="Generate Report",
+                                    prepend_icon="mdi-file-document-edit-outline",
+                                    color="primary",
+                                    variant="flat",
+                                    click=ctrl.generate_report,
+                                )
+                            with vuetify3.VCol(cols=12, md=6):
+                                with vuetify3.VRow(classes="justify-end", no_gutters=True):
+                                    vuetify3.VBtn(
+                                        text="Download .txt",
+                                        prepend_icon="mdi-download",
+                                        color="secondary",
+                                        variant="outlined",
+                                        v_show="report_generated",
+                                        click=(
+                                            "report_txt_payload && window && window.document && (function(){"
+                                            "const d=window.document;"
+                                            "const a=d.createElement('a');"
+                                            "a.href='data:text/plain;charset=utf-8;base64,'+report_txt_payload;"
+                                            "a.download=report_filename||'county_report.txt';"
+                                            "d.body.appendChild(a);a.click();a.remove();"
+                                            "})()"
+                                        ),
+                                    )
+                                    vuetify3.VBtn(
+                                        text="Download .txt",
+                                        prepend_icon="mdi-download",
+                                        color="secondary",
+                                        variant="outlined",
+                                        disabled=True,
+                                        v_show="!report_generated",
+                                    )
+
+                        # Status hint
+                        with vuetify3.VSheet(
+                            class_="pa-4 mt-2 mb-4 tc-report-status",
+                            elevation=0,
+                            rounded="lg",
+                            color="#f8fafc",
+                        ):
+                            vuetify3.VLabel(
+                                "{{ report_generated ? 'Report generated successfully.' : report_text }}",
+                                class_="text-body-2",
+                            )
+
+                        # Always render cards; show fallback text until generated
+                        with vuetify3.VRow(classes="gy-4"):
+                            with vuetify3.VCol(cols=12, md=6):
+                                with vuetify3.VCard(class_="tc-chart-card tc-report-card", elevation=0, rounded="lg"):
+                                    with vuetify3.VCardTitle(class_="tc-report-head"):
+                                        "Quick Summary"
+                                    with vuetify3.VCardText(class_="tc-report-pre"):
+                                        html.Pre("{{ report_summary_text }}")
+                            with vuetify3.VCol(cols=12, md=6):
+                                with vuetify3.VCard(class_="tc-chart-card tc-report-card", elevation=0, rounded="lg"):
+                                    with vuetify3.VCardTitle(class_="tc-report-head"):
+                                        "Computed Stats"
+                                    with vuetify3.VCardText(class_="tc-report-pre"):
+                                        html.Pre("{{ report_stats_text }}")
+                            with vuetify3.VCol(cols=12, md=6):
+                                with vuetify3.VCard(class_="tc-chart-card tc-report-card", elevation=0, rounded="lg"):
+                                    with vuetify3.VCardTitle(class_="tc-report-head"):
+                                        "Narrative Insights"
+                                    with vuetify3.VCardText(class_="tc-report-pre"):
+                                        html.Pre("{{ report_insights_text }}")
+                            with vuetify3.VCol(cols=12, md=6):
+                                with vuetify3.VCard(class_="tc-chart-card tc-report-card", elevation=0, rounded="lg"):
+                                    with vuetify3.VCardTitle(class_="tc-report-head"):
+                                        "Chart References"
+                                    with vuetify3.VCardText(class_="tc-report-pre"):
+                                        html.Pre("{{ report_chart_refs_text }}")
 
         # ── Settings View ──
+        _settings_trame_port = os.environ.get("TRAME_PORT", "7654").strip()
         with vuetify3.VContainer(
             fluid=True,
-            classes="fill-height pa-4 pa-md-6",
+            classes="pa-4 pa-md-6",
             v_show="current_view === 'settings'"
         ):
-            with vuetify3.VCard(classes="fill-height overflow-hidden", elevation=2, rounded="lg"):
-                with vuetify3.VCardTitle():
-                    "Settings"
-                with vuetify3.VCardText():
+            with vuetify3.VContainer(fluid=True, classes="pa-4 tc-view-shell"):
+                with vuetify3.VRow(classes="ga-4"):
                     with vuetify3.VCol(cols=12):
-                        with vuetify3.VCard(outlined=True, elevation=1, rounded="lg"):
-                            with vuetify3.VCardTitle():
-                                "Theme Settings"
+                        with vuetify3.VCardTitle(class_="text-h6 mb-2 px-0"):
+                            "Settings"
+                        html.P(
+                            "Tune defaults, analysis options, and quick actions for the Texas population dashboard.",
+                            class_="text-body-2 text-medium-emphasis mb-4",
+                        )
+
+                # Row 1: compact trio — appearance, analysis, actions (less vertical scroll on md+)
+                with vuetify3.VRow(classes="ga-4", align="stretch"):
+                    with vuetify3.VCol(cols=12, md=4):
+                        with vuetify3.VCard(
+                            elevation=2,
+                            rounded="lg",
+                            class_="tc-chart-card tc-settings-card d-flex flex-column",
+                        ):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "Appearance"
                             with vuetify3.VCardText():
                                 vuetify3.VSwitch(
                                     v_model=("dark_mode", False),
                                     label="Dark Mode",
                                     color="primary",
                                     inset=True,
-                                    hide_details=True
+                                    hide_details=True,
                                 )
-                                vuetify3.VDivider(class_="my-4")
-                                "When enabled, dark mode applies a darker color scheme to the entire application."
+                                html.P(
+                                    "Darker theme for the whole app. You can also toggle from the toolbar.",
+                                    class_="tc-settings-hint mt-3 mb-0",
+                                )
+
+                    with vuetify3.VCol(cols=12, md=4):
+                        with vuetify3.VCard(
+                            elevation=2,
+                            rounded="lg",
+                            class_="tc-chart-card tc-settings-card d-flex flex-column",
+                        ):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "Analysis"
+                            with vuetify3.VCardText():
+                                vuetify3.VSwitch(
+                                    v_model=("cluster_analysis", False),
+                                    label="County clusters",
+                                    color="primary",
+                                    hide_details=True,
+                                    density="comfortable",
+                                    class_="mb-1",
+                                )
+                                html.P(
+                                    "Updates cluster view on the Dashboard (Advanced Analysis) for the current year.",
+                                    class_="tc-settings-hint mb-4",
+                                )
+                                vuetify3.VSwitch(
+                                    v_model=("show_predictions", False),
+                                    label="Population predictions",
+                                    color="primary",
+                                    hide_details=True,
+                                    density="comfortable",
+                                    class_="mb-1",
+                                )
+                                html.P(
+                                    "Adds forecast overlays on the main chart when supported.",
+                                    class_="tc-settings-hint mb-0",
+                                )
+
+                    with vuetify3.VCol(cols=12, md=4):
+                        with vuetify3.VCard(
+                            elevation=2,
+                            rounded="lg",
+                            class_="tc-chart-card tc-settings-card d-flex flex-column",
+                        ):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "Quick actions"
+                            with vuetify3.VCardText():
+                                with html.Div(classes="d-flex flex-column ga-2 tc-settings-actions"):
+                                    vuetify3.VBtn(
+                                        text="Reset map camera",
+                                        variant="outlined",
+                                        prepend_icon="mdi-axis-arrow",
+                                        click=ctrl.view_reset_camera,
+                                    )
+                                    vuetify3.VBtn(
+                                        text="Regenerate report",
+                                        variant="outlined",
+                                        prepend_icon="mdi-file-document-outline",
+                                        click=ctrl.generate_report,
+                                    )
+                                    vuetify3.VBtn(
+                                        text="County comparison",
+                                        variant="outlined",
+                                        prepend_icon="mdi-compare",
+                                        click="show_comparison = true",
+                                    )
+                                html.P(
+                                    "Open Reports to read or export the generated .txt file.",
+                                    class_="tc-settings-hint mt-4 mb-0",
+                                )
+
+                # Row 2: defaults — year full width; selects in a 3-col grid (clearer labels than stacked full width)
+                with vuetify3.VRow(classes="ga-4"):
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(
+                            elevation=2,
+                            rounded="lg",
+                            class_="tc-chart-card",
+                        ):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "Default selections"
+                            with vuetify3.VCardText():
+                                vuetify3.VSlider(
+                                    v_model=("selected_year", 2019),
+                                    min=2010,
+                                    max=2019,
+                                    step=1,
+                                    thumb_label=True,
+                                    label="Year (2010–2019)",
+                                    hide_details=True,
+                                    class_="mb-6",
+                                )
+                                with vuetify3.VRow(classes="ga-4"):
+                                    with vuetify3.VCol(cols=12, md=4):
+                                        vuetify3.VSelect(
+                                            v_model=("selected_county", state.selected_county),
+                                            items=("counties", county_list),
+                                            label="County",
+                                            hide_details=True,
+                                            density="comfortable",
+                                            variant="outlined",
+                                        )
+                                    with vuetify3.VCol(cols=12, md=4):
+                                        vuetify3.VSelect(
+                                            v_model=("visualization_mode", "standard"),
+                                            items=(
+                                                "viz_modes",
+                                                [
+                                                    "standard",
+                                                    "density",
+                                                    "scatter_matrix",
+                                                    "regional_pie",
+                                                    "regional_bar",
+                                                    "heatmap",
+                                                    "correlation",
+                                                ],
+                                            ),
+                                            label="Map / view mode",
+                                            hide_details=True,
+                                            density="comfortable",
+                                            variant="outlined",
+                                        )
+                                    with vuetify3.VCol(cols=12, md=4):
+                                        vuetify3.VSelect(
+                                            v_model=("chart_type", "POPULATION TREND"),
+                                            items=("chart_type_items", CHART_TYPE_ITEMS),
+                                            label="Dashboard chart type",
+                                            hide_details=True,
+                                            density="comfortable",
+                                            variant="outlined",
+                                        )
+
+                # Row 3: system info as labeled rows + copy paths
+                with vuetify3.VRow(classes="ga-4"):
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(
+                            elevation=2,
+                            rounded="lg",
+                            class_="tc-chart-card",
+                        ):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "System & data"
+                            with vuetify3.VCardText(class_="pa-4 pt-2"):
+                                with vuetify3.VRow(
+                                    classes="tc-settings-about-row align-center ma-0",
+                                    no_gutters=True,
+                                ):
+                                    with vuetify3.VCol(cols=12, sm=4, md=3):
+                                        html.Div(
+                                            "Population CSV",
+                                            class_="text-caption font-weight-medium text-medium-emphasis text-uppercase",
+                                        )
+                                    with vuetify3.VCol(cols=12, sm=7, md=8):
+                                        html.Div(
+                                            CSV_FILE,
+                                            class_="text-body-2 text-monospace text-break",
+                                            style="word-break: break-all;",
+                                        )
+                                    # Copy helper removed to keep client JS simple; copy path manually if needed.
+
+                                with vuetify3.VRow(
+                                    classes="tc-settings-about-row align-center ma-0",
+                                    no_gutters=True,
+                                ):
+                                    with vuetify3.VCol(cols=12, sm=4, md=3):
+                                        html.Div(
+                                            "County geometry (VTK)",
+                                            class_="text-caption font-weight-medium text-medium-emphasis text-uppercase",
+                                        )
+                                    with vuetify3.VCol(cols=12, sm=7, md=8):
+                                        html.Div(
+                                            VTK_FILE,
+                                            class_="text-body-2 text-monospace text-break",
+                                            style="word-break: break-all;",
+                                        )
+                                    # Copy helper removed to keep client JS simple; copy path manually if needed.
+
+                                with vuetify3.VRow(
+                                    classes="tc-settings-about-row align-center ma-0",
+                                    no_gutters=True,
+                                ):
+                                    with vuetify3.VCol(cols=12, sm=4, md=3):
+                                        html.Div(
+                                            "Coverage",
+                                            class_="text-caption font-weight-medium text-medium-emphasis text-uppercase",
+                                        )
+                                    with vuetify3.VCol(cols=12, sm=8, md=9):
+                                        html.Div(
+                                            f"Years 2010–2019 · {len(county_list)} counties",
+                                            class_="text-body-2",
+                                        )
+
+                                with vuetify3.VRow(
+                                    classes="tc-settings-about-row align-center ma-0",
+                                    no_gutters=True,
+                                ):
+                                    with vuetify3.VCol(cols=12, sm=4, md=3):
+                                        html.Div(
+                                            "Server port",
+                                            class_="text-caption font-weight-medium text-medium-emphasis text-uppercase",
+                                        )
+                                    with vuetify3.VCol(cols=12, sm=8, md=9):
+                                        html.Div(
+                                            (
+                                                f"TRAME_PORT base: {_settings_trame_port}. "
+                                                "If that port is busy, the app may use the next free port."
+                                            ),
+                                            class_="text-body-2",
+                                        )
 
         # ── Help View ──
         with vuetify3.VContainer(
@@ -2215,11 +2767,193 @@ with SinglePageWithDrawerLayout(
             classes="fill-height pa-4 pa-md-6",
             v_show="current_view === 'help'"
         ):
-            with vuetify3.VCard(classes="fill-height overflow-hidden", elevation=2, rounded="lg"):
-                with vuetify3.VCardTitle():
-                    "Help & Documentation"
-                with vuetify3.VCardText():
-                    "Use the sidebar to navigate between views. Select a county from the toolbar dropdown to see its data."
+            with vuetify3.VContainer(fluid=True, classes="pa-4 tc-view-shell"):
+                # Intro card
+                with vuetify3.VRow(classes="mb-4"):
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "Help & Documentation"
+                            with vuetify3.VCardText():
+                                html.P(
+                                    "This dashboard lets you explore Texas county population trends, regions, and detailed reports.",
+                                    class_="text-body-2 mb-2",
+                                )
+                                html.P(
+                                    "Use the left sidebar to switch views, and the toolbar at the top to change the map view and county.",
+                                    class_="text-body-2 mb-4",
+                                )
+                                with vuetify3.VRow(classes="ga-2", justify="start"):
+                                    with vuetify3.VCol(cols=12, sm=6, md=3):
+                                        vuetify3.VBtn(
+                                            text="Open Dashboard",
+                                            color="primary",
+                                            variant="flat",
+                                            block=True,
+                                            click="current_view = 'dashboard'",
+                                        )
+                                    with vuetify3.VCol(cols=12, sm=6, md=3):
+                                        vuetify3.VBtn(
+                                            text="Open Reports",
+                                            color="secondary",
+                                            variant="outlined",
+                                            block=True,
+                                            click="current_view = 'reports'",
+                                        )
+
+                # Quick tour panels
+                with vuetify3.VRow():
+                    with vuetify3.VCol(cols=12):
+                        with vuetify3.VCard(elevation=2, rounded="lg", class_="tc-chart-card"):
+                            with vuetify3.VCardTitle(class_="tc-chart-title"):
+                                "Quick tour"
+                            with vuetify3.VCardText():
+                                with vuetify3.VExpansionPanels(mandatory=False):
+                                    # Getting started
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Getting started"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "1. Pick a county from the toolbar in the top-right.",
+                                                    "2. Use the View dropdown to switch between map and advanced analysis modes.",
+                                                    "3. Move the year slider on Dashboard or Regional Analysis to focus on a specific year.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Dashboard",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'dashboard'",
+                                            )
+
+                                    # Dashboard
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Dashboard"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "Shows the 3D map and main charts for the selected county.",
+                                                    "Use the tabs above the chart (Population, Growth, State %, Rank, State Mean) to switch metrics.",
+                                                    "Toggle advanced analysis on the Dashboard card to see clusters and forecasts when available.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Dashboard",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'dashboard'",
+                                            )
+
+                                    # Regional Analysis
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Regional analysis"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "Compares populations across Texas regions for a selected year.",
+                                                    "Use the year slider at the top of the view to see how regional totals change over time.",
+                                                    "Scroll down for density maps and a text summary of regional statistics.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Regional analysis",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'regional'",
+                                            )
+
+                                    # Population Trends
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Population trends"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "Shows how a single county has changed from 2010–2019.",
+                                                    "The top chart tracks total population; the bottom chart shows growth rate over time.",
+                                                    "Change the county using the selector at the top of the view to compare histories.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Population trends",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'trends'",
+                                            )
+
+                                    # Demographics
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Demographics"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "Provides breakdowns and summary statistics for the selected county.",
+                                                    "Use this view when you need a quick numeric snapshot instead of charts.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Demographics",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'demographics'",
+                                            )
+
+                                    # Reports & exports
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Reports & exports"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "Generates a narrative county report based on the currently selected county and year.",
+                                                    "Use the Generate Report button at the top of the Reports view to refresh the sections.",
+                                                    "When a report is ready, use the Download .txt button to export it for sharing.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Reports",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'reports'",
+                                            )
+
+                                    # Settings
+                                    with vuetify3.VExpansionPanel():
+                                        with vuetify3.VExpansionPanelTitle():
+                                            "Settings"
+                                        with vuetify3.VExpansionPanelText():
+                                            html.Ul(
+                                                [
+                                                    "Change appearance (dark mode), default county/year, and analysis toggles.",
+                                                    "Use Quick actions to reset the 3D map camera or regenerate a county report.",
+                                                    "The System & data section lists where the CSV and VTK inputs are loaded from.",
+                                                ],
+                                                class_="mb-3",
+                                            )
+                                            vuetify3.VBtn(
+                                                text="Go to Settings",
+                                                variant="text",
+                                                color="primary",
+                                                size="small",
+                                                click="current_view = 'settings'",
+                                            )
 
         # Comparison Dialog
         with vuetify3.VDialog(
@@ -2262,7 +2996,28 @@ with SinglePageWithDrawerLayout(
 
 # Start the server
 if __name__ == "__main__":
-    if setup_visualization():
-        server.start(port=7654)
-    else:
+    if not setup_visualization():
         print("Failed to initialize visualization")
+    else:
+        # Honor TRAME_PORT if set, and fall back if occupied (Windows 10048)
+        raw = os.environ.get("TRAME_PORT", "7654").strip()
+        try:
+            base_port = int(raw)
+        except ValueError:
+            base_port = 7654
+
+        last_err = None
+        for port in range(base_port, min(base_port + 10, 65536)):
+            try:
+                print(f"App running at: http://localhost:{port}/")
+                server.start(port=port)
+                break
+            except OSError as err:
+                last_err = err
+                # 10048 on Windows: address in use
+                if getattr(err, "errno", None) not in (10048,):
+                    raise
+                print(f"Port {port} already in use, trying next...")
+        else:
+            if last_err:
+                raise last_err
